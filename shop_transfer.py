@@ -1,24 +1,24 @@
 import os
 import re
-from datetime import datetime
-from typing import List
+from datetime import datetime, timezone
+from typing import List, Optional
 
 from bson import ObjectId
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, StreamingResponse
-from gridfs import GridFSBucket
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse, Response
 from pymongo import MongoClient
 
 app = FastAPI()
 
-MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017/")
-DB_NAME = os.getenv("MONGO_DB", "g3_smartnet")
-SYNC_TOKEN = os.getenv("G3_SYNC_TOKEN", "")  # Optional shared secret for sync_from_cloud.py
+MONGO_URI = os.getenv("MONGO_URI", "").strip()
+MONGO_DB = os.getenv("MONGO_DB", "g3_smartnet").strip()
+SYNC_TOKEN = os.getenv("G3_SYNC_TOKEN", "").strip()
 
-mongo_client = MongoClient(MONGO_URI)
-db = mongo_client[DB_NAME]
-jobs_col = db["print_jobs"]
-fs_bucket = GridFSBucket(db, bucket_name="print_files")
+if not MONGO_URI:
+    raise RuntimeError("MONGO_URI environment variable is required")
+
+mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=8000)
+jobs_col = mongo_client[MONGO_DB]["print_jobs"]
 
 HTML_PAGE = """
 <!DOCTYPE html>
@@ -26,7 +26,7 @@ HTML_PAGE = """
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>G3 Smart Net - Quick File Transfer</title>
+  <title>g3smartesevai_Print - Quick File Transfer</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #f4f6f9; margin: 0; padding: 20px; display: flex; justify-content: center; }
     .card { background: #fff; max-width: 420px; width: 100%; padding: 24px; border-radius: 14px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); }
@@ -43,7 +43,7 @@ HTML_PAGE = """
 </head>
 <body>
   <div class="card">
-    <h2>E-Sevai_G3SmartNet_Print</h2>
+    <h2>g3smartesevai_Print</h2>
     <p class="sub">No 55 Near Mutumariamman kovil lakshmipuram chrompet • Send files directly to shop PC</p>
     <form id="uploadForm">
       <label for="customerName">Your Name (உங்கள் பெயர்)</label>
@@ -93,9 +93,14 @@ HTML_PAGE = """
 """
 
 
-def _check_token(token: str | None):
-    if SYNC_TOKEN and token != SYNC_TOKEN:
+def verify_token(x_sync_token: Optional[str]) -> None:
+    if SYNC_TOKEN and x_sync_token != SYNC_TOKEN:
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -109,29 +114,27 @@ async def upload_files(
 ):
     cleaned_customer = customer_name.strip() or "Customer"
     safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", cleaned_customer) or "Customer"
-    timestamp = datetime.utcnow().strftime("%H%M%S")
+    timestamp = datetime.now(timezone.utc).strftime("%H%M%S")
     saved_files = []
 
     for file in files:
-        clean_filename = os.path.basename(file.filename or "upload")
+        raw_name = os.path.basename(file.filename or "upload")
+        clean_filename = re.sub(r"[^a-zA-Z0-9._-]", "_", raw_name) or "upload"
         final_name = f"{safe_name}_{timestamp}_{clean_filename}"
-        content = await file.read()
 
-        grid_id = fs_bucket.upload_from_stream(
-            final_name,
-            content,
-            metadata={"customer_name": cleaned_customer, "original_filename": clean_filename},
-        )
+        content = await file.read()
+        if len(content) > 12 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="File too large (max 12MB)")
 
         jobs_col.insert_one(
             {
                 "customer_name": cleaned_customer,
-                "original_filename": clean_filename,
+                "original_filename": raw_name,
                 "saved_filename": final_name,
-                "gridfs_id": grid_id,
+                "data": content,
                 "size_bytes": len(content),
                 "status": "pending",
-                "uploaded_at": datetime.utcnow(),
+                "uploaded_at": datetime.now(timezone.utc),
             }
         )
         saved_files.append(final_name)
@@ -139,15 +142,15 @@ async def upload_files(
     return {"status": "ok", "count": len(saved_files), "files": saved_files}
 
 
-@app.get("/files")
-async def list_pending_files(token: str | None = None):
-    _check_token(token)
-    docs = list(jobs_col.find({"status": "pending"}).sort("uploaded_at", 1))
+@app.get("/jobs")
+async def list_pending_jobs(x_sync_token: Optional[str] = Header(default=None)):
+    verify_token(x_sync_token)
+    docs = list(jobs_col.find({"status": "pending"}, {"data": 0}).sort("uploaded_at", 1))
     return [
         {
-            "job_id": str(d["_id"]),
-            "saved_filename": d["saved_filename"],
-            "customer_name": d.get("customer_name", "Customer"),
+            "id": str(d["_id"]),
+            "customer_name": d.get("customer_name"),
+            "saved_filename": d.get("saved_filename"),
             "size_bytes": d.get("size_bytes", 0),
         }
         for d in docs
@@ -155,30 +158,33 @@ async def list_pending_files(token: str | None = None):
 
 
 @app.get("/download/{job_id}")
-async def download_file(job_id: str, token: str | None = None):
-    _check_token(token)
+async def download_job(job_id: str, x_sync_token: Optional[str] = Header(default=None)):
+    verify_token(x_sync_token)
     try:
-        doc = jobs_col.find_one({"_id": ObjectId(job_id)})
+        oid = ObjectId(job_id)
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid job_id")
-    if not doc:
+        raise HTTPException(status_code=400, detail="Invalid job ID")
+
+    doc = jobs_col.find_one({"_id": oid})
+    if not doc or "data" not in doc:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    stream = fs_bucket.open_download_stream(doc["gridfs_id"])
     headers = {"Content-Disposition": f'attachment; filename="{doc["saved_filename"]}"'}
-    return StreamingResponse(stream, media_type="application/octet-stream", headers=headers)
+    return Response(content=doc["data"], media_type="application/octet-stream", headers=headers)
 
 
-@app.post("/ack/{job_id}")
-async def acknowledge_file(job_id: str, token: str | None = None):
-    _check_token(token)
+@app.post("/done/{job_id}")
+async def mark_done(job_id: str, x_sync_token: Optional[str] = Header(default=None)):
+    verify_token(x_sync_token)
     try:
-        res = jobs_col.update_one(
-            {"_id": ObjectId(job_id)},
-            {"$set": {"status": "synced", "synced_at": datetime.utcnow()}},
-        )
+        oid = ObjectId(job_id)
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid job_id")
+        raise HTTPException(status_code=400, detail="Invalid job ID")
+
+    res = jobs_col.update_one(
+        {"_id": oid},
+        {"$unset": {"data": ""}, "$set": {"status": "synced", "synced_at": datetime.now(timezone.utc)}},
+    )
     if res.matched_count == 0:
         raise HTTPException(status_code=404, detail="Job not found")
-    return {"status": "synced", "job_id": job_id}
+    return {"status": "ok"}
